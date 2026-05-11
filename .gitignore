@@ -1,0 +1,36 @@
+# Large data / installer
+*.loom
+*.h5ad
+Miniconda3-*.sh
+fast*.loom
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.egg-info/
+.venv/
+.ipynb_checkpoints/
+
+# Backups & editor scratch
+*~
+*.backup
+\#*\#
+.#*
+
+# Generated artifacts
+results/*.png
+test/*.png
+test/*.csv
+test/*.h5ad
+results/*.csv
+pipeline/AB_API/
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+
+# Streamlit cache
+.streamlit/

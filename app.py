@@ -677,28 +677,45 @@ def step_mapping():
                         riemann_b=riemann_b,
                     )
 
-                    # Image-space placement: doublets → shared border, others → diffusion
-                    cluster_to_region = mapping_df.attrs["cluster_to_region"]
+                    # Image-space placement:
+                    #   - doublets → shared border between top-2 clusters' regions
+                    #     (top-2 from kNN votes in expression space)
+                    #   - non-doublet cells → random pixel inside their region,
+                    #     diffused along the kNN graph, projected back to the
+                    #     region mask every step
+                    # Compose merge_map ∘ cluster_to_region so every *original*
+                    # Leiden label resolves to a region, even after cluster merging.
+                    merge_map = mapping_df.attrs.get("cluster_merge_map", {})
+                    base_c2r = mapping_df.attrs["cluster_to_region"]
+                    cluster_to_region = {
+                        str(c): int(base_c2r.get(str(merge_map.get(str(c), str(c))), -1))
+                        for c in set(adata.obs["leiden"].astype(str).values)
+                    }
                     sel_mask = np.isin(
                         adata.obs["leiden"].astype(str).values,
                         [str(c) for c in selected],
                     )
-                    xy, kind = place_cells_in_image(
+                    emb_for_anchors = adata.obsm.get(
+                        "X_umap", adata.obsm.get("X_tsne")
+                    )
+                    xy, kind, dbg = place_cells_in_image(
                         label_image=st.session_state.region_labels,
                         region_props_df=props,
                         cluster_col=adata.obs["leiden"].astype(str).values,
                         sel_mask=sel_mask,
                         doublet_mask=mapping_df.attrs["doublet_mask"],
-                        soft_assignments=mapping_df.attrs["soft_assignments"],
-                        region_label_order=mapping_df.attrs["region_label_order"],
+                        embedding_coords=emb_for_anchors,
                         cluster_to_region=cluster_to_region,
                         transition_matrix=mapping_df.attrs["transition_matrix"],
+                        # PCA-space connectivities → doublet top-2 cluster votes
+                        expression_graph=adata.obsp.get("connectivities"),
                         anchor_frac=anchor_frac,
                         n_iter=max(40, n_iter),
                         alpha=min(alpha, 0.7),
                     )
                     mapping_df.attrs["image_xy"] = xy
                     mapping_df.attrs["placement_kind"] = kind
+                    mapping_df.attrs["doublet_top2"] = dbg["doublet_top2"]
 
                     st.session_state.mapping_df = mapping_df
                     st.session_state.mapping_mode = "diffusion"

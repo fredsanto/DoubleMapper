@@ -328,7 +328,8 @@ def label_propagation(
     n_iter: int = 30,
     alpha: float = 0.85,
     tol: float = 1e-4,
-) -> tuple[np.ndarray, np.ndarray]:
+    return_soft: bool = False,
+) -> tuple:
     """
     Semi-supervised label propagation.
 
@@ -336,6 +337,7 @@ def label_propagation(
     Returns:
         region_assignments: int (N_cells,) — hard region label per cell (-1 = unselected)
         confidence        : float (N_cells,) — max soft probability per cell
+        F (optional)      : float (N_cells, n_regions) — full soft probability matrix
     """
     N = transition_matrix.shape[0]
 
@@ -363,6 +365,8 @@ def label_propagation(
     unresolved = (~anchor_mask) & (F.sum(axis=1) < 1e-6)
     assignments[unresolved] = -1
 
+    if return_soft:
+        return assignments, confidence, F
     return assignments, confidence
 
 
@@ -531,11 +535,14 @@ def run_full_mapping(
         region_labels_list,
     )
 
-    # --- 6. Build anchor arrays (with doublet boundary placement) ---
+    # --- 6. Build anchor arrays ---
+    # Non-doublets only are anchored at their cluster's region; doublets are NOT
+    # anchored during propagation — they receive a soft signal from the graph
+    # and their image position is fixed later on the shared border between their
+    # top-2 regions (see pipeline.placement.place_cells_in_image).
     anchor_mask_cells = np.zeros(N, dtype=bool)
     anchor_region_ids = np.full(N, -1, dtype=int)
 
-    # Get doublet mask if available
     doublet_mask = np.zeros(N, dtype=bool)
     if doublet_key in adata.obs:
         doublet_mask = adata.obs[doublet_key].values.astype(bool)
@@ -544,49 +551,30 @@ def run_full_mapping(
         region_id = cluster_to_region.get(str(mc), -1)
         if region_id < 0:
             continue
-        # find index in effective region_labels_list
         try:
             region_idx = region_labels_list.index(int(region_id))
         except ValueError:
             continue
 
-        # cells in this merged cluster
         cells_in_cluster = np.where((merged_col == mc) & sel_mask)[0]
         if len(cells_in_cluster) == 0:
             continue
 
-        # Separate doublets and non-doublets
-        is_doublet = doublet_mask[cells_in_cluster]
-        non_doublet_cells = cells_in_cluster[~is_doublet]
-        doublet_cells = cells_in_cluster[is_doublet]
+        non_doublet_cells = cells_in_cluster[~doublet_mask[cells_in_cluster]]
+        if len(non_doublet_cells) == 0:
+            continue
 
-        # Anchor non-doublet cells: fraction closest to their centroid
-        if len(non_doublet_cells) > 0:
-            centroid = umap_coords[non_doublet_cells].mean(axis=0)
-            dists = np.linalg.norm(umap_coords[non_doublet_cells] - centroid, axis=1)
-            n_anchor = max(1, int(len(non_doublet_cells) * anchor_frac))
-            closest = non_doublet_cells[np.argsort(dists)[:n_anchor]]
+        centroid = umap_coords[non_doublet_cells].mean(axis=0)
+        dists = np.linalg.norm(umap_coords[non_doublet_cells] - centroid, axis=1)
+        n_anchor = max(1, int(len(non_doublet_cells) * anchor_frac))
+        closest = non_doublet_cells[np.argsort(dists)[:n_anchor]]
+        anchor_mask_cells[closest] = True
+        anchor_region_ids[closest] = region_idx
 
-            anchor_mask_cells[closest] = True
-            anchor_region_ids[closest] = region_idx
-
-        # Place doublets at region boundaries (for optimal placement ambiguity)
-        if len(doublet_cells) > 0:
-            # Mark them as anchors but with a special boundary region index
-            # We'll use negative indices to indicate boundary placement
-            anchor_mask_cells[doublet_cells] = True
-            # Use region_idx + n_regions_eff to indicate boundary of this region
-            anchor_region_ids[doublet_cells] = region_idx + n_regions_eff
-
-    # Store doublet info for label propagation adjustment
-    doublet_boundary_mask = (anchor_mask_cells) & (anchor_region_ids >= n_regions_eff)
-    result_df.attrs["doublet_boundary_mask"] = doublet_boundary_mask
-    result_df.attrs["n_regions_eff"] = n_regions_eff
-
-    # --- 7. Label propagation ---
-    region_assignments_idx, confidence = label_propagation(
+    # --- 7. Label propagation (keep soft probabilities) ---
+    region_assignments_idx, confidence, soft_F = label_propagation(
         T, anchor_mask_cells, anchor_region_ids, n_regions=n_regions_eff,
-        n_iter=n_iter, alpha=alpha,
+        n_iter=n_iter, alpha=alpha, return_soft=True,
     )
 
     # Convert region index → effective region label (possibly merged)
@@ -618,10 +606,14 @@ def run_full_mapping(
     result_df.loc[~sel_mask, "region_label"] = -1
     result_df.loc[~sel_mask, "confidence"] = 0.0
 
-    # Store merge info for reporting
+    # Store merge info + soft assignments for downstream image-space placement
     result_df.attrs["region_merge_map"] = region_merge_map or {}
     result_df.attrs["cluster_merge_map"] = merge_map
     result_df.attrs["cluster_to_region"] = cluster_to_region
+    result_df.attrs["soft_assignments"] = soft_F
+    result_df.attrs["region_label_order"] = region_labels_list
+    result_df.attrs["doublet_mask"] = doublet_mask
+    result_df.attrs["transition_matrix"] = T
 
     return result_df
 

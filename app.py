@@ -101,8 +101,70 @@ def _run_segmentation(img_bytes, n_regions, compactness, method):
     return image, labels, props
 
 
+# ── Place cells on histology image (uses pipeline.placement) ───────────────
+def _place_cells_in_image(image, label_image, mapping_df, umap_df, color_map,
+                          gene_expr=None, gene_name=None,
+                          show_doublet_halo=True, point_size=20):
+    """
+    Render the histology with cells positioned by:
+      - doublets on the shared border between their top-2 regions,
+      - non-doublet anchors at region centroid,
+      - remaining cells by graph diffusion.
+
+    The (x, y) coordinates and placement_kind come from mapping_df.attrs,
+    populated by step_mapping (which calls pipeline.placement.place_cells_in_image).
+    """
+    fig, ax = plt.subplots(figsize=(8, 8), facecolor="white")
+
+    # Show the segmented histology
+    label_rgb = skcolor.label2rgb(label_image, image, kind="overlay", bg_label=0, alpha=0.25)
+    boundary = skseg.mark_boundaries(label_rgb, label_image, color=(0, 0, 0), mode="thick")
+    ax.imshow(boundary)
+
+    xy = mapping_df.attrs.get("image_xy", None)
+    kind = mapping_df.attrs.get("placement_kind", None)
+    if xy is None or kind is None:
+        ax.text(0.5, 0.5, "No placement available — run Step 4.",
+                transform=ax.transAxes, ha="center", va="center")
+        ax.axis("off")
+        return fig
+
+    sel = mapping_df["region_label"].values >= 0
+
+    if gene_expr is not None:
+        # colour by gene expression for selected cells; greys for the rest
+        sc = ax.scatter(xy[sel, 0], xy[sel, 1], c=gene_expr[sel],
+                        cmap="viridis", s=point_size, alpha=0.85,
+                        linewidths=0)
+        cbar = plt.colorbar(sc, ax=ax, fraction=0.04, pad=0.02)
+        cbar.set_label(f"{gene_name} expression", fontsize=9)
+    else:
+        cluster_col = mapping_df["cluster"].astype(str).values
+        for cl in sorted(np.unique(cluster_col[sel]), key=str):
+            m = sel & (cluster_col == cl)
+            ax.scatter(xy[m, 0], xy[m, 1],
+                       c=color_map.get(str(cl), "#999999"),
+                       s=point_size, alpha=0.85, linewidths=0, label=str(cl))
+        ax.legend(title="Cluster", bbox_to_anchor=(1.02, 1),
+                  loc="upper left", fontsize=8, markerscale=1.2, framealpha=0.9)
+
+    # Doublet halos
+    if show_doublet_halo:
+        doub = (kind == 3) | (kind == 4)
+        if doub.any():
+            ax.scatter(xy[doub, 0], xy[doub, 1],
+                       s=point_size * 4, facecolors="none",
+                       edgecolors="red", linewidths=1.2, alpha=0.9,
+                       label="doublet")
+
+    ax.set_title("Cells on Histology  (red halo = doublet on border)", fontsize=11)
+    ax.axis("off")
+    plt.tight_layout()
+    return fig
+
+
 # ── Overlay UMAP on image ───────────────────────────────────────────────────
-def _overlay_umap_on_image(image, umap_coords, umap_df, color_col, color_map, 
+def _overlay_umap_on_image(image, umap_coords, umap_df, color_col, color_map,
                             title="Cells on Image", highlight=None, point_size=15,
                             labels=None, props=None):
     """
@@ -342,9 +404,11 @@ def step_load():
         res    = st.slider("Leiden res",  0.1,   2.0,  0.5, 0.05)
         embedding_type = st.selectbox(
             "Embedding",
-            ["Image-constrained UMAP", "Standard UMAP", "t-SNE"],
+            ["Standard UMAP", "Image-constrained UMAP", "t-SNE"],
             index=0,
-            help="Image-constrained UMAP projects cells onto the image manifold defined in Step 1."
+            help="Standard UMAP + diffusion mapping (recommended): doublets are pinned to the "
+                 "shared border between their two most-likely regions; other cells settle by "
+                 "graph diffusion."
         )
 
     loom_dir   = "/home/fredsanto/UMAP_CONSTR"
@@ -408,7 +472,7 @@ def step_load():
                 )
                 umap_df = get_umap_dataframe(adata)
             else:
-                embedding = embedding_type.lower().replace("-", "").replace(" ", "")
+                embedding = {"Standard UMAP": "umap", "t-SNE": "tsne"}.get(embedding_type, "umap")
                 adata, umap_df = _run_pipeline(loom_path, n_hvgs, n_pcs, n_nbrs, res, embedding)
              
             st.session_state.adata_proc = adata
@@ -588,12 +652,15 @@ def step_mapping():
         if mapping_mode == "Diffusion mapping":
             with st.spinner("Running diffusion mapping…"):
                 from pipeline.mapping import run_full_mapping
+                from pipeline.placement import place_cells_in_image
                 try:
-                    # Get Riemann and doublet parameters from session state
                     use_riemann = st.session_state.get("use_riemann", False)
                     riemann_a = st.session_state.get("riemann_a", 1.0)
                     riemann_b = st.session_state.get("riemann_b", 1.0)
                     place_doublets = st.session_state.get("place_doublets_boundary", True)
+
+                    # pick the right 2-D embedding key for the kNN graph
+                    embedding_key = "X_umap" if "X_umap" in adata.obsm else "X_tsne"
 
                     mapping_df = run_full_mapping(
                         adata=adata,
@@ -604,14 +671,45 @@ def step_mapping():
                         anchor_frac=anchor_frac,
                         n_iter=n_iter,
                         alpha=alpha,
+                        embedding_key=embedding_key,
                         use_riemann=use_riemann,
                         riemann_a=riemann_a,
                         riemann_b=riemann_b,
                     )
+
+                    # Image-space placement: doublets → shared border, others → diffusion
+                    cluster_to_region = mapping_df.attrs["cluster_to_region"]
+                    sel_mask = np.isin(
+                        adata.obs["leiden"].astype(str).values,
+                        [str(c) for c in selected],
+                    )
+                    xy, kind = place_cells_in_image(
+                        label_image=st.session_state.region_labels,
+                        region_props_df=props,
+                        cluster_col=adata.obs["leiden"].astype(str).values,
+                        sel_mask=sel_mask,
+                        doublet_mask=mapping_df.attrs["doublet_mask"],
+                        soft_assignments=mapping_df.attrs["soft_assignments"],
+                        region_label_order=mapping_df.attrs["region_label_order"],
+                        cluster_to_region=cluster_to_region,
+                        transition_matrix=mapping_df.attrs["transition_matrix"],
+                        anchor_frac=anchor_frac,
+                        n_iter=max(40, n_iter),
+                        alpha=min(alpha, 0.7),
+                    )
+                    mapping_df.attrs["image_xy"] = xy
+                    mapping_df.attrs["placement_kind"] = kind
+
                     st.session_state.mapping_df = mapping_df
                     st.session_state.mapping_mode = "diffusion"
                     mapped = (mapping_df["region_label"] >= 0).sum()
-                    st.success(f"Mapped {mapped:,} / {len(mapping_df):,} cells across {n_regions} regions.")
+                    n_doub = int(((kind == 3) | (kind == 4)).sum())
+                    n_border = int((kind == 3).sum())
+                    st.success(
+                        f"Mapped {mapped:,} / {len(mapping_df):,} cells across {n_regions} regions. "
+                        f"{n_border} doublets pinned to shared borders "
+                        f"({n_doub - n_border} on own-region perimeter as fallback)."
+                    )
                 except Exception as e:
                     st.error(f"Mapping failed: {e}")
                     st.exception(e)
@@ -782,13 +880,11 @@ def step_viz():
     # ── RIGHT: histology + cells inside regions ─────────────────────────────
     with col_hist:
         st.subheader("Cells placed in histological regions")
-        # Use image-constrained embedding if available
-        embedding_coords = None
-        if mapping_mode == "image_constrained" and "X_umap_image" in adata.obsm:
-            embedding_coords = adata.obsm["X_umap_image"]
-        fig_h = _place_cells_in_image(image, labels_img, mapping_df,
-                                      umap_df, cl_cmap,
-                                      embedding_coords=embedding_coords)
+        fig_h = _place_cells_in_image(
+            image, labels_img, mapping_df, umap_df, cl_cmap,
+            gene_expr=gene_expr,
+            gene_name=selected_gene if selected_gene != "None" else None,
+        )
         st.pyplot(fig_h)
         plt.close(fig_h)
 
@@ -858,8 +954,11 @@ def step_viz():
                            "cluster_region_mapping.csv", "text/csv")
     with c2:
         buf = io.BytesIO()
-        fig_h2 = _place_cells_in_image(image, labels_img, mapping_df, umap_df, cl_cmap,
-                                       embedding_coords=embedding_coords)
+        fig_h2 = _place_cells_in_image(
+            image, labels_img, mapping_df, umap_df, cl_cmap,
+            gene_expr=gene_expr,
+            gene_name=selected_gene if selected_gene != "None" else None,
+        )
         fig_h2.savefig(buf, format="png", dpi=150, bbox_inches="tight")
         buf.seek(0)
         plt.close(fig_h2)
